@@ -1,0 +1,71 @@
+name: Build StudyLock APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Locate project (extracts the ZIP if needed)
+        run: |
+          shopt -s nullglob nocaseglob
+          best="" ; bestv=-1
+          for z in *.zip; do
+            # Only full projects count; "changed files" or other zips are skipped.
+            if ! unzip -Z1 "$z" | grep -q 'settings\.gradle\.kts$'; then
+              echo "Skipping $z (not a full project)"; continue
+            fi
+            v=$(printf '%s' "$z" | grep -oiE -- '-v[0-9]+' | tail -n 1 | grep -oE '[0-9]+' || true)
+            v=$((10#${v:-0}))
+            echo "Found $z (version $v)"
+            if [ "$v" -gt "$bestv" ]; then best="$z"; bestv=$v; fi
+          done
+          if [ -n "$best" ]; then
+            echo "Building from $best"
+            unzip -q "$best" -d _src
+            settings=$(find _src -name settings.gradle.kts | head -n 1)
+            echo "PROJECT=$(dirname "$settings")" >> "$GITHUB_ENV"
+            echo "SOURCE=$best" >> "$GITHUB_ENV"
+          elif [ -f settings.gradle.kts ]; then
+            echo "PROJECT=." >> "$GITHUB_ENV"
+            echo "SOURCE=repository files" >> "$GITHUB_ENV"
+          else
+            echo "::error::Upload a StudyLock project zip to the repository root"
+            exit 1
+          fi
+      - name: Test and build
+        run: |
+          set -o pipefail
+          cd "$PROJECT"
+          chmod +x gradlew
+          ./gradlew clean testDebugUnitTest assembleDebug --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+      - name: Show errors
+        if: failure()
+        run: |
+          [ -f build.log ] || exit 0
+          grep -E '^e:' build.log | head -n 10 | sed 's/^/::error::/' || true
+          grep -A6 'What went wrong' build.log | head -n 12 || true
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: StudyLock-build-log
+          path: build.log
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v7
+        with:
+          name: StudyLock-debug-apk
+          path: ${{ env.PROJECT }}/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+      - name: Publish APK for direct phone download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp "$PROJECT/app/build/outputs/apk/debug/app-debug.apk" StudyLock.apk
+          gh release create "build-${{ github.run_number }}-${{ github.run_attempt }}" StudyLock.apk \
+            --title "StudyLock (build ${{ github.run_number }}) - $SOURCE" --notes "Built from $SOURCE" --target "$GITHUB_SHA"
